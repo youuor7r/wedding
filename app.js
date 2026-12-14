@@ -267,7 +267,7 @@
           hasReceivedRemote = true;
           state = normalizeState(remoteVal);
           saveLocalOnly();
-          renderAll();
+          if (!dragState) renderAll();
         }
         setSyncBadge(
           "connected",
@@ -415,6 +415,12 @@
               const hasNote = Boolean(item.note && item.note.trim());
               return `
                 <li class="todo-item ${item.done ? "done" : ""}" data-cat-id="${cat.id}" data-item-id="${item.id}">
+                  <button type="button" class="drag-handle" data-action="drag" aria-label="순서 변경" title="드래그하여 순서 변경">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                      <line x1="3" y1="5.5" x2="13" y2="5.5"></line>
+                      <line x1="3" y1="10.5" x2="13" y2="10.5"></line>
+                    </svg>
+                  </button>
                   <button type="button" class="todo-check-btn" data-action="toggle" aria-label="${item.done ? "완료 해제" : "완료 표시"}">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
                       <polyline points="20 6 9 17 4 12"></polyline>
@@ -738,6 +744,148 @@
       });
     });
   }
+
+  function reorderCategoryItems(catId, newVisibleOrder) {
+    const visibleSet = new Set(newVisibleOrder);
+    mutateState((s) => {
+      const targetCat = s.categories.find((c) => c.id === catId);
+      if (!targetCat) return;
+
+      const byId = new Map(targetCat.items.map((item) => [item.id, item]));
+      const orderedVisible = newVisibleOrder
+        .map((id) => byId.get(id))
+        .filter(Boolean);
+
+      const slots = [];
+      targetCat.items.forEach((item, idx) => {
+        if (visibleSet.has(item.id)) slots.push(idx);
+      });
+
+      if (slots.length !== orderedVisible.length) return;
+      slots.forEach((slotIdx, i) => {
+        targetCat.items[slotIdx] = orderedVisible[i];
+      });
+    });
+  }
+
+  // Pointer-based Drag-to-Reorder (works on iOS Safari, Android Chrome, and Desktop)
+  let dragState = null;
+
+  categoriesContainer.addEventListener("pointerdown", (e) => {
+    const handle = e.target.closest(".drag-handle");
+    if (!handle) return;
+
+    const itemEl = handle.closest(".todo-item[data-item-id]");
+    const listEl = handle.closest(".todo-list");
+    if (!itemEl || !listEl) return;
+
+    e.preventDefault();
+
+    const catId = itemEl.dataset.catId;
+    const initialOrder = Array.from(listEl.querySelectorAll(".todo-item[data-item-id]")).map(
+      (el) => el.dataset.itemId
+    );
+
+    if (initialOrder.length < 2) return;
+
+    try {
+      handle.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unavailable
+    }
+
+    itemEl.classList.add("dragging");
+    listEl.classList.add("is-reordering");
+
+    dragState = {
+      pointerId: e.pointerId,
+      handle,
+      itemEl,
+      listEl,
+      catId,
+      initialOrder
+    };
+  });
+
+  window.addEventListener(
+    "pointermove",
+    (e) => {
+      if (!dragState || e.pointerId !== dragState.pointerId) return;
+      e.preventDefault();
+
+      const { itemEl, listEl } = dragState;
+      const siblings = Array.from(
+        listEl.querySelectorAll(".todo-item[data-item-id]:not(.dragging)")
+      );
+
+      let insertTarget = null;
+      for (const sibling of siblings) {
+        const rect = sibling.getBoundingClientRect();
+        if (e.clientY < rect.top + rect.height / 2) {
+          insertTarget = sibling;
+          break;
+        }
+      }
+
+      if (insertTarget) {
+        if (itemEl.nextElementSibling !== insertTarget) {
+          listEl.insertBefore(itemEl, insertTarget);
+        }
+      } else if (listEl.lastElementChild !== itemEl) {
+        listEl.appendChild(itemEl);
+      }
+
+      // Gentle auto-scroll near viewport top/bottom on mobile
+      if (e.clientY < 84) {
+        window.scrollBy(0, -10);
+      } else if (e.clientY > window.innerHeight - 84) {
+        window.scrollBy(0, 10);
+      }
+    },
+    { passive: false }
+  );
+
+  // Extra iOS Safari scroll guard while actively dragging a handle
+  window.addEventListener(
+    "touchmove",
+    (e) => {
+      if (dragState) e.preventDefault();
+    },
+    { passive: false }
+  );
+
+  function finishDrag(e) {
+    if (!dragState || (e && e.pointerId !== dragState.pointerId)) return;
+
+    const { handle, itemEl, listEl, catId, initialOrder, pointerId } = dragState;
+    dragState = null;
+
+    try {
+      if (handle.hasPointerCapture(pointerId)) {
+        handle.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // ignore
+    }
+
+    itemEl.classList.remove("dragging");
+    listEl.classList.remove("is-reordering");
+
+    const newOrder = Array.from(listEl.querySelectorAll(".todo-item[data-item-id]")).map(
+      (el) => el.dataset.itemId
+    );
+
+    const changed =
+      newOrder.length === initialOrder.length &&
+      newOrder.some((id, idx) => id !== initialOrder[idx]);
+
+    if (changed) {
+      reorderCategoryItems(catId, newOrder);
+    }
+  }
+
+  window.addEventListener("pointerup", finishDrag);
+  window.addEventListener("pointercancel", finishDrag);
 
   // Event Listeners
   tabBtns.forEach((btn) => {
@@ -1199,7 +1347,7 @@
           hasReceivedRemote = true;
           state = normalizeState(remoteVal);
           saveLocalOnly();
-          renderAll();
+          if (!dragState) renderAll();
         },
         () => {
           setSyncBadge(

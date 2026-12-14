@@ -594,7 +594,7 @@ button {
 .todo-item {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
+  gap: 8px;
   padding: 11px 2px;
   border-bottom: 1px solid var(--surface-soft);
   transition: background 0.15s ease;
@@ -602,6 +602,44 @@ button {
 
 .todo-item:last-child {
   border-bottom: none;
+}
+
+.todo-item.dragging {
+  position: relative;
+  z-index: 10;
+  background: var(--surface);
+  border-radius: var(--radius-sm);
+  outline: 1.5px solid var(--smoke);
+  box-shadow: 0 6px 18px rgba(126, 31, 134, 0.14);
+  padding-left: 6px;
+  padding-right: 6px;
+}
+
+.todo-list.is-reordering {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.drag-handle {
+  width: 22px;
+  height: 24px;
+  margin-top: 1px;
+  border-radius: var(--radius-xs);
+  color: var(--text-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: grab;
+  touch-action: none;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.drag-handle:active,
+.todo-item.dragging .drag-handle {
+  cursor: grabbing;
+  color: var(--magenta);
+  background: var(--smoke-soft);
 }
 
 .todo-check-btn {
