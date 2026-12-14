@@ -168,7 +168,7 @@
     }
   }
 
-  function saveState() {
+  function saveStateFullOverwrite() {
     saveLocalOnly();
 
     if (firebaseEnabled && dbRef) {
@@ -196,6 +196,98 @@
           showToast("서버 동기화에 실패했습니다. (로컬에는 저장됨)");
         });
     }
+  }
+
+  // Conflict-free atomic state mutation: applies locally immediately,
+  // and merges cleanly on top of the latest Firebase server state via transaction
+  // so two people editing different memos/todos simultaneously never overwrite each other.
+  function mutateState(updater) {
+    updater(state);
+    saveLocalOnly();
+    renderAll();
+
+    if (firebaseEnabled && dbRef) {
+      setSyncBadge("syncing", "동기화 중...");
+      try {
+        window.firebase.database().goOnline();
+      } catch {
+        // ignore
+      }
+      dbRef
+        .transaction((remoteVal) => {
+          const base = remoteVal ? normalizeState(remoteVal) : normalizeState(state);
+          updater(base);
+          return {
+            ...base,
+            _updatedAt: Date.now(),
+            _clientId: CLIENT_ID
+          };
+        })
+        .then((result) => {
+          if (result && result.committed && result.snapshot && result.snapshot.val()) {
+            state = normalizeState(result.snapshot.val());
+            saveLocalOnly();
+            renderAll();
+          }
+          setSyncBadge(
+            "connected",
+            "실시간 동기화",
+            "Firebase 실시간 동기화가 연결되어 있습니다. 수정 사항이 상대방 기기에도 바로 반영됩니다."
+          );
+        })
+        .catch(() => {
+          setSyncBadge(
+            "error",
+            "동기화 오류",
+            "Firebase 쓰기 권한이 거부되었거나 네트워크 오류입니다. 잠시 후 다시 시도해 주세요."
+          );
+          showToast("서버 동기화에 실패했습니다. (로컬에는 저장됨)");
+        });
+    }
+  }
+
+  function forceSyncFromServer(showFeedback = false) {
+    if (!firebaseEnabled || !dbRef) {
+      if (showFeedback) openSettingsModal();
+      return;
+    }
+
+    setSyncBadge("syncing", "새로고침...");
+    try {
+      window.firebase.database().goOnline();
+    } catch {
+      // ignore
+    }
+
+    dbRef
+      .once("value")
+      .then((snapshot) => {
+        const remoteVal = snapshot.val();
+        if (remoteVal) {
+          hasReceivedRemote = true;
+          state = normalizeState(remoteVal);
+          saveLocalOnly();
+          renderAll();
+        }
+        setSyncBadge(
+          "connected",
+          "실시간 동기화",
+          "Firebase 실시간 동기화가 연결되어 있습니다. 체크와 메모가 상대방 기기에도 바로 반영됩니다."
+        );
+        if (showFeedback) {
+          showToast("최신 데이터로 동기화했습니다.");
+        }
+      })
+      .catch(() => {
+        setSyncBadge(
+          "error",
+          "연결 오류",
+          "서버에서 최신 데이터를 가져오지 못했습니다. 네트워크를 확인해 주세요."
+        );
+        if (showFeedback) {
+          showToast("동기화에 실패했습니다. 네트워크를 확인해 주세요.");
+        }
+      });
   }
 
   function generateId(prefix) {
@@ -608,9 +700,13 @@
     const cat = state.categories.find((c) => c.id === catId);
     const item = cat?.items.find((i) => i.id === itemId);
     if (!item) return;
-    item.done = !item.done;
-    saveState();
-    renderAll();
+    const nextDone = !item.done;
+
+    mutateState((s) => {
+      const targetCat = s.categories.find((c) => c.id === catId);
+      const targetItem = targetCat?.items.find((i) => i.id === itemId);
+      if (targetItem) targetItem.done = nextDone;
+    });
   }
 
   function deleteTodo(catId, itemId) {
@@ -619,20 +715,27 @@
     const idx = cat.items.findIndex((i) => i.id === itemId);
     if (idx === -1) return;
 
-    const [removed] = cat.items.splice(idx, 1);
-    lastDeletedTodo = { catId, index: idx, item: removed };
-    saveState();
-    renderAll();
+    const removedCopy = { ...cat.items[idx] };
+    lastDeletedTodo = { catId, index: idx, item: removedCopy };
 
-    showToast(`"${removed.text}" 삭제됨`, "되돌리기", () => {
+    mutateState((s) => {
+      const targetCat = s.categories.find((c) => c.id === catId);
+      if (!targetCat) return;
+      const targetIdx = targetCat.items.findIndex((i) => i.id === itemId);
+      if (targetIdx !== -1) targetCat.items.splice(targetIdx, 1);
+    });
+
+    showToast(`"${removedCopy.text}" 삭제됨`, "되돌리기", () => {
       if (!lastDeletedTodo) return;
-      const targetCat = state.categories.find((c) => c.id === lastDeletedTodo.catId);
-      if (targetCat) {
-        targetCat.items.splice(lastDeletedTodo.index, 0, lastDeletedTodo.item);
-        saveState();
-        renderAll();
-      }
+      const restore = lastDeletedTodo;
       lastDeletedTodo = null;
+      mutateState((s) => {
+        const targetCat = s.categories.find((c) => c.id === restore.catId);
+        if (targetCat && !targetCat.items.some((i) => i.id === restore.item.id)) {
+          const insertAt = Math.min(restore.index, targetCat.items.length);
+          targetCat.items.splice(insertAt, 0, { ...restore.item });
+        }
+      });
     });
   }
 
@@ -796,43 +899,62 @@
     if (!text) return;
 
     const targetCatId = todoCategorySelect.value;
-    const targetCat = state.categories.find((c) => c.id === targetCatId);
-    if (!targetCat) return;
-
     const editId = todoEditId.value;
+    const origCatId = todoOriginalCatId.value;
     const note = todoNoteInput.value.trim();
+    const nextDone = todoDoneCheckbox.checked;
 
     if (editId) {
-      const origCatId = todoOriginalCatId.value;
-      const origCat = state.categories.find((c) => c.id === origCatId);
-      const itemIdx = origCat ? origCat.items.findIndex((i) => i.id === editId) : -1;
+      mutateState((s) => {
+        let foundItem = null;
+        let sourceCat = s.categories.find((c) => c.id === origCatId);
+        let sourceIdx = sourceCat ? sourceCat.items.findIndex((i) => i.id === editId) : -1;
 
-      if (origCat && itemIdx !== -1) {
-        const item = origCat.items[itemIdx];
-        item.text = text;
-        item.note = note;
-        item.done = todoDoneCheckbox.checked;
-
-        if (origCatId !== targetCatId) {
-          origCat.items.splice(itemIdx, 1);
-          targetCat.items.push(item);
+        if (sourceIdx === -1) {
+          for (const c of s.categories) {
+            const idx = c.items.findIndex((i) => i.id === editId);
+            if (idx !== -1) {
+              sourceCat = c;
+              sourceIdx = idx;
+              break;
+            }
+          }
         }
-      }
-      showToast("할 일이 저장되었습니다.");
-    } else {
-      targetCat.items.push({
-        id: generateId("todo"),
-        text,
-        done: false,
-        note
+
+        const destCat = s.categories.find((c) => c.id === targetCatId);
+        if (!sourceCat || sourceIdx === -1 || !destCat) return;
+
+        foundItem = sourceCat.items[sourceIdx];
+        foundItem.text = text;
+        foundItem.note = note;
+        foundItem.done = nextDone;
+
+        if (sourceCat.id !== destCat.id) {
+          sourceCat.items.splice(sourceIdx, 1);
+          if (!destCat.items.some((i) => i.id === foundItem.id)) {
+            destCat.items.push(foundItem);
+          }
+        }
       });
+      showToast("할 일과 메모가 저장되었습니다.");
+    } else {
+      const newTodoId = generateId("todo");
       collapsedCategories.delete(targetCatId);
+      mutateState((s) => {
+        const destCat = s.categories.find((c) => c.id === targetCatId);
+        if (destCat && !destCat.items.some((i) => i.id === newTodoId)) {
+          destCat.items.push({
+            id: newTodoId,
+            text,
+            done: false,
+            note
+          });
+        }
+      });
       showToast("새 할 일이 추가되었습니다.");
     }
 
-    saveState();
     closeAllModals();
-    renderAll();
   });
 
   deleteTodoBtn.addEventListener("click", () => {
@@ -852,51 +974,58 @@
     if (!title || !content) return;
 
     const editId = noteEditId.value;
+    const nowIso = new Date().toISOString();
+
     if (editId) {
-      const existing = state.extraNotes.find((n) => n.id === editId);
-      if (existing) {
-        existing.title = title;
-        existing.tag = tag;
-        existing.content = content;
-        existing.updatedAt = new Date().toISOString();
-      }
+      mutateState((s) => {
+        const existing = s.extraNotes.find((n) => n.id === editId);
+        if (existing) {
+          existing.title = title;
+          existing.tag = tag;
+          existing.content = content;
+          existing.updatedAt = nowIso;
+        }
+      });
       showToast("메모가 수정되었습니다.");
     } else {
-      state.extraNotes.unshift({
-        id: generateId("note"),
-        title,
-        tag,
-        content,
-        updatedAt: new Date().toISOString()
+      const newNoteId = generateId("note");
+      mutateState((s) => {
+        if (!s.extraNotes.some((n) => n.id === newNoteId)) {
+          s.extraNotes.unshift({
+            id: newNoteId,
+            title,
+            tag,
+            content,
+            updatedAt: nowIso
+          });
+        }
       });
       showToast("새 메모가 저장되었습니다.");
     }
 
-    saveState();
     closeAllModals();
-    renderAll();
   });
 
   deleteNoteBtn.addEventListener("click", () => {
     const editId = noteEditId.value;
     if (!editId) return;
-    const idx = state.extraNotes.findIndex((n) => n.id === editId);
-    if (idx !== -1) {
-      state.extraNotes.splice(idx, 1);
-      saveState();
-      closeAllModals();
-      renderAll();
-      showToast("메모가 삭제되었습니다.");
-    }
+    mutateState((s) => {
+      const idx = s.extraNotes.findIndex((n) => n.id === editId);
+      if (idx !== -1) s.extraNotes.splice(idx, 1);
+    });
+    closeAllModals();
+    showToast("메모가 삭제되었습니다.");
   });
 
   // Settings Handlers
   weddingInfoForm.addEventListener("submit", (e) => {
     e.preventDefault();
-    state.venueName = venueInput.value.trim();
-    state.weddingDate = weddingDateInput.value;
-    saveState();
-    renderHeader();
+    const nextVenue = venueInput.value.trim();
+    const nextDate = weddingDateInput.value;
+    mutateState((s) => {
+      s.venueName = nextVenue;
+      s.weddingDate = nextDate;
+    });
     closeAllModals();
     showToast("기본 정보가 저장되었습니다.");
   });
@@ -904,19 +1033,20 @@
   addCategoryBtn.addEventListener("click", () => {
     const title = newCategoryInput.value.trim();
     if (!title) return;
-    const nextNumber =
-      state.categories.reduce((max, c) => Math.max(max, Number(c.number) || 0), 0) + 1;
-    const newCat = {
-      id: generateId("cat"),
-      number: nextNumber,
-      title,
-      shortTitle: title.slice(0, 8),
-      items: []
-    };
-    state.categories.push(newCat);
+    const newCatId = generateId("cat");
     newCategoryInput.value = "";
-    saveState();
-    renderAll();
+    mutateState((s) => {
+      if (s.categories.some((c) => c.id === newCatId)) return;
+      const nextNumber =
+        s.categories.reduce((max, c) => Math.max(max, Number(c.number) || 0), 0) + 1;
+      s.categories.push({
+        id: newCatId,
+        number: nextNumber,
+        title,
+        shortTitle: title.slice(0, 8),
+        items: []
+      });
+    });
     showToast(`"${title}" 카테고리가 추가되었습니다.`);
   });
 
@@ -968,7 +1098,7 @@
       }
       state = normalizeState(parsed);
       selectedCategoryId = "all";
-      saveState();
+      saveStateFullOverwrite();
       closeAllModals();
       renderAll();
       showToast("백업 데이터를 복원했습니다.");
@@ -985,15 +1115,24 @@
     state = cloneInitialData();
     selectedCategoryId = "all";
     collapsedCategories.clear();
-    saveState();
+    saveStateFullOverwrite();
     closeAllModals();
     renderAll();
     showToast("초기 체크리스트로 되돌렸습니다.");
   });
 
   if (syncStatusBtn) {
-    syncStatusBtn.addEventListener("click", openSettingsModal);
+    syncStatusBtn.addEventListener("click", () => forceSyncFromServer(true));
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      forceSyncFromServer(false);
+    }
+  });
+
+  window.addEventListener("online", () => forceSyncFromServer(false));
+  window.addEventListener("focus", () => forceSyncFromServer(false));
 
   function initFirebaseSync() {
     const cfg = window.WEDDING_FIREBASE_CONFIG || {};
@@ -1052,13 +1191,8 @@
           const remoteVal = snapshot.val();
           if (!remoteVal) {
             // First-time seed into empty Firebase DB
-            saveState();
+            saveStateFullOverwrite();
             hasReceivedRemote = true;
-            return;
-          }
-
-          // Ignore our own write echo once initialized
-          if (hasReceivedRemote && remoteVal._clientId === CLIENT_ID) {
             return;
           }
 
